@@ -26,3 +26,11 @@ func TestRequestUnauthenticated(t *testing.T) {
 	_, err := Get("/me/drive/root", badAuth)
 	assert.Error(t, err, "An unauthenticated request was not handled as an error")
 }
+
+func TestItemPath(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "/me/drive/root", ItemPath("", "root"))
+	assert.Equal(t, "/me/drive/items/abc%21", ItemPath("", "abc!"))
+	assert.Equal(t, "/drives/b%21xyz/root", ItemPath("b!xyz", "root"))
+	assert.Equal(t, "/drives/b%21xyz/items/abc/children", childrenPathID("b!xyz", "abc"))
+}

@@ -24,6 +24,19 @@ func (f *Filesystem) getInodeContent(i *Inode) *[]byte {
 	return &data
 }
 
+// newUploadSession creates an UploadSession with the drive ID translated for
+// use with the API.
+func (f *Filesystem) newUploadSession(i *Inode, data *[]byte) (*UploadSession, error) {
+	session, err := NewUploadSession(i, data)
+	if err == nil {
+		if session.TargetID == "" {
+			session.DriveID, session.ParentID = f.apiParent(i)
+		}
+		session.DriveID = f.apiDrive(session.DriveID)
+	}
+	return session, err
+}
+
 // remoteID uploads a file to obtain a Onedrive ID if it doesn't already
 // have one. This is necessary to avoid race conditions against uploads if the
 // file has not already been uploaded.
@@ -38,7 +51,7 @@ func (f *Filesystem) remoteID(i *Inode) (string, error) {
 	if isLocalID(originalID) && f.auth.AccessToken != "" {
 		// perform a blocking upload of the item
 		data := f.getInodeContent(i)
-		session, err := NewUploadSession(i, data)
+		session, err := f.newUploadSession(i, data)
 		if err != nil {
 			return originalID, err
 		}
@@ -53,7 +66,10 @@ func (f *Filesystem) remoteID(i *Inode) (string, error) {
 				// A file with this name already exists on the server, get its ID and
 				// use that. This is probably the same file, but just got uploaded
 				// earlier.
-				children, err := graph.GetItemChildren(i.ParentID(), f.auth)
+				driveID, parentID := f.apiParent(i)
+				children, err := graph.GetItemChildrenDrive(
+					f.apiDrive(driveID), parentID, f.auth,
+				)
 				if err != nil {
 					return originalID, err
 				}
@@ -170,7 +186,8 @@ func (f *Filesystem) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string
 	ctx.Debug().Msg("")
 
 	// create the new directory on the server
-	item, err := graph.Mkdir(name, id, f.auth)
+	driveID, targetID := inode.Target()
+	item, err := graph.MkdirDrive(name, f.apiDrive(driveID), targetID, f.auth)
 	if err != nil {
 		ctx.Error().Err(err).Msg("Could not create remote directory!")
 		return fuse.EREMOTEIO
@@ -482,6 +499,9 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 
 	ctx.Debug().Msg("")
 
+	// must be fetched before locking the inode
+	driveID, targetID := inode.Target()
+
 	// we have something on disk-
 	// verify content against what we're supposed to have
 	inode.Lock()
@@ -529,7 +549,7 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 	defer f.content.Delete(tempID)
 
 	// replace content only on a match
-	size, err := graph.GetItemContentStream(id, f.auth, temp)
+	size, err := graph.GetItemContentStreamDrive(f.apiDrive(driveID), targetID, f.auth, temp)
 	if err != nil || !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
 		ctx.Error().Err(err).Msg("Failed to fetch remote content.")
 		return fuse.EREMOTEIO
@@ -568,7 +588,7 @@ func (f *Filesystem) Unlink(cancel <-chan struct{}, in *fuse.InHeader, name stri
 	// if no ID, the item is local-only, and does not need to be deleted on the
 	// server
 	if !isLocalID(id) {
-		if err := graph.Remove(id, f.auth); err != nil {
+		if err := graph.RemoveDrive(f.apiDrive(child.DriveID()), id, f.auth); err != nil {
 			ctx.Err(err).Msg("Failed to delete item on server. Aborting op.")
 			return fuse.EREMOTEIO
 		}
@@ -820,8 +840,15 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 	dest := filepath.Join(newParentItem.Path(), newName)
 
 	inode, _ := f.GetChild(oldParentID, name, f.auth)
+	if inode == nil {
+		return fuse.ENOENT
+	}
+	newDriveID, newParentID := newParentItem.Target()
+	if !strings.EqualFold(f.apiDrive(inode.DriveID()), f.apiDrive(newDriveID)) {
+		// items cannot be moved between drives, let userspace copy+delete instead
+		return fuse.Status(syscall.EXDEV)
+	}
 	id, err := f.remoteID(inode)
-	newParentID := newParentItem.ID()
 
 	ctx := log.With().
 		Str("op", "Rename").
@@ -843,7 +870,7 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 	}
 
 	// perform remote rename
-	if err = graph.Rename(id, newName, newParentID, f.auth); err != nil {
+	if err = graph.RenameDrive(f.apiDrive(inode.DriveID()), id, newName, newParentID, f.auth); err != nil {
 		ctx.Error().Err(err).Msg("Failed to rename remote item.")
 		return fuse.EREMOTEIO
 	}

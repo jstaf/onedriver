@@ -45,11 +45,9 @@ func NewInode(name string, mode uint32, parent *Inode) *Inode {
 	itemParent := &graph.DriveItemParent{ID: "", Path: ""}
 	if parent != nil {
 		itemParent.Path = parent.Path()
-		parent.RLock()
-		itemParent.ID = parent.DriveItem.ID
-		itemParent.DriveID = parent.DriveItem.Parent.DriveID
-		itemParent.DriveType = parent.DriveItem.Parent.DriveType
-		parent.RUnlock()
+		itemParent.DriveID, _ = parent.Target()
+		itemParent.ID = parent.ID()
+		itemParent.DriveType = parent.targetDriveType()
 	}
 
 	currentTime := time.Now()
@@ -101,9 +99,11 @@ func NewInodeDriveItem(item *graph.DriveItem) *Inode {
 	if item == nil {
 		return nil
 	}
-	return &Inode{
+	inode := &Inode{
 		DriveItem: *item,
 	}
+	inode.DriveItem.FillFromRemote()
+	return inode
 }
 
 // String is only used for debugging by go-fuse
@@ -176,6 +176,57 @@ func (i *Inode) ParentID() string {
 		return ""
 	}
 	return i.DriveItem.Parent.ID
+}
+
+// DriveID returns the ID of the drive the item itself lives in. Empty if
+// unknown, which refers to the user's own drive.
+func (i *Inode) DriveID() string {
+	i.RLock()
+	defer i.RUnlock()
+	if i.DriveItem.Parent == nil {
+		return ""
+	}
+	return i.DriveItem.Parent.DriveID
+}
+
+// Target returns the drive ID and item ID that operations on the item's content
+// or children should be performed against. For links to items in other drives
+// (like folders from other SharePoint sites) this is the linked item, otherwise
+// it is the item itself.
+func (i *Inode) Target() (string, string) {
+	i.RLock()
+	defer i.RUnlock()
+	if i.DriveItem.IsRemote() {
+		return i.DriveItem.RemoteItem.Parent.DriveID, i.DriveItem.RemoteItem.ID
+	}
+	driveID := ""
+	if i.DriveItem.Parent != nil {
+		driveID = i.DriveItem.Parent.DriveID
+	}
+	return driveID, i.DriveItem.ID
+}
+
+// remoteTargetID returns the ID of the linked item if this inode is a link to an
+// item in another drive, or an empty string otherwise.
+func (i *Inode) remoteTargetID() string {
+	i.RLock()
+	defer i.RUnlock()
+	if i.DriveItem.IsRemote() {
+		return i.DriveItem.RemoteItem.ID
+	}
+	return ""
+}
+
+func (i *Inode) targetDriveType() string {
+	i.RLock()
+	defer i.RUnlock()
+	if i.DriveItem.IsRemote() {
+		return i.DriveItem.RemoteItem.Parent.DriveType
+	}
+	if i.DriveItem.Parent == nil {
+		return ""
+	}
+	return i.DriveItem.Parent.DriveType
 }
 
 // Path returns an inode's full Path

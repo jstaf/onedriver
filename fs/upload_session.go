@@ -43,6 +43,8 @@ type UploadSession struct {
 	ID                 string    `json:"id"`
 	OldID              string    `json:"oldID"`
 	ParentID           string    `json:"parentID"`
+	DriveID            string    `json:"driveID,omitempty"`  // empty for the user's own drive
+	TargetID           string    `json:"targetID,omitempty"` // set when uploading to a linked remote file
 	NodeID             uint64    `json:"nodeID"`
 	Name               string    `json:"name"`
 	ExpirationDateTime time.Time `json:"expirationDateTime"`
@@ -108,10 +110,16 @@ func NewUploadSession(inode *Inode, data *[]byte) (*UploadSession, error) {
 		ID:       inode.DriveItem.ID,
 		OldID:    inode.DriveItem.ID,
 		ParentID: inode.DriveItem.Parent.ID,
+		DriveID:  inode.DriveItem.Parent.DriveID,
 		NodeID:   inode.nodeID,
 		Name:     inode.DriveItem.Name,
 		Data:     *data,
 		ModTime:  *inode.DriveItem.ModTime,
+	}
+	if inode.DriveItem.IsRemote() {
+		// a link to a file in another drive, write to the linked file instead
+		session.DriveID = inode.DriveItem.RemoteItem.Parent.DriveID
+		session.TargetID = inode.DriveItem.RemoteItem.ID
 	}
 	inode.RUnlock()
 
@@ -192,6 +200,14 @@ func (u *UploadSession) Upload(auth *graph.Auth) error {
 	log.Info().Str("id", u.ID).Str("name", u.Name).Msg("Uploading file.")
 	u.setState(uploadStarted, nil)
 
+	u.Lock()
+	driveID := u.DriveID
+	targetID := u.ID
+	if u.TargetID != "" {
+		targetID = u.TargetID
+	}
+	u.Unlock()
+
 	var uploadPath string
 	var resp []byte
 	if u.Size < uploadLargeSize {
@@ -201,15 +217,12 @@ func (u *UploadSession) Upload(auth *graph.Auth) error {
 		// support these either (this is why we have to use etags).
 		if isLocalID(u.ID) {
 			uploadPath = fmt.Sprintf(
-				"/me/drive/items/%s:/%s:/content",
-				url.PathEscape(u.ParentID),
+				"%s:/%s:/content",
+				graph.ItemPath(driveID, u.ParentID),
 				url.PathEscape(u.Name),
 			)
 		} else {
-			uploadPath = fmt.Sprintf(
-				"/me/drive/items/%s/content",
-				url.PathEscape(u.ID),
-			)
+			uploadPath = graph.ItemPath(driveID, targetID) + "/content"
 		}
 		// small files handled in this block
 		var err error
@@ -225,15 +238,12 @@ func (u *UploadSession) Upload(auth *graph.Auth) error {
 	} else {
 		if isLocalID(u.ID) {
 			uploadPath = fmt.Sprintf(
-				"/me/drive/items/%s:/%s:/createUploadSession",
-				url.PathEscape(u.ParentID),
+				"%s:/%s:/createUploadSession",
+				graph.ItemPath(driveID, u.ParentID),
 				url.PathEscape(u.Name),
 			)
 		} else {
-			uploadPath = fmt.Sprintf(
-				"/me/drive/items/%s/createUploadSession",
-				url.PathEscape(u.ID),
-			)
+			uploadPath = graph.ItemPath(driveID, targetID) + "/createUploadSession"
 		}
 		sessionPostData, _ := json.Marshal(UploadSessionPost{
 			ConflictBehavior: "replace",
@@ -301,9 +311,9 @@ func (u *UploadSession) Upload(auth *graph.Auth) error {
 			// multipart uploads, so we manually fetch the newly updated item
 			var remotePtr *graph.DriveItem
 			if isLocalID(u.ID) {
-				remotePtr, err = graph.GetItemChild(u.ParentID, u.Name, auth)
+				remotePtr, err = graph.GetItemChildDrive(driveID, u.ParentID, u.Name, auth)
 			} else {
-				remotePtr, err = graph.GetItem(u.ID, auth)
+				remotePtr, err = graph.GetItemDrive(driveID, targetID, auth)
 			}
 			if err == nil {
 				remote = *remotePtr
@@ -326,7 +336,9 @@ func (u *UploadSession) Upload(auth *graph.Auth) error {
 	}
 	// update the UploadSession's ID in the event that we exchange a local for a remote ID
 	u.Lock()
-	u.ID = remote.ID
+	if u.TargetID == "" {
+		u.ID = remote.ID
+	}
 	u.ETag = remote.ETag
 	u.Unlock()
 	return u.setState(uploadComplete, nil)
