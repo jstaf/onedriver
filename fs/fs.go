@@ -175,6 +175,9 @@ func (f *Filesystem) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string
 		return fuse.ENOENT
 	}
 	id := inode.ID()
+	if isVirtualID(id) {
+		return fuse.EPERM
+	}
 	path := filepath.Join(inode.Path(), name)
 	ctx := log.With().
 		Str("op", "Mkdir").
@@ -422,6 +425,9 @@ func (f *Filesystem) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string
 	if child, _ := f.GetChild(parentID, name, f.auth); child != nil {
 		return fuse.Status(syscall.EEXIST)
 	}
+	if isVirtualID(parentID) {
+		return fuse.EPERM
+	}
 
 	inode := NewInode(name, in.Mode, parent)
 	ctx.Debug().
@@ -575,6 +581,10 @@ func (f *Filesystem) Unlink(cancel <-chan struct{}, in *fuse.InHeader, name stri
 	}
 
 	id := child.ID()
+	if isVirtualID(parentID) || isVirtualID(id) {
+		// SharePoint sites and libraries cannot be deleted from here
+		return fuse.EPERM
+	}
 	path := child.Path()
 	ctx := log.With().
 		Str("op", "Unlink").
@@ -842,6 +852,9 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 	inode, _ := f.GetChild(oldParentID, name, f.auth)
 	if inode == nil {
 		return fuse.ENOENT
+	}
+	if isVirtualID(oldParentID) || isVirtualID(newParentItem.ID()) || isVirtualID(inode.ID()) {
+		return fuse.EPERM
 	}
 	newDriveID, newParentID := newParentItem.Target()
 	if !strings.EqualFold(f.apiDrive(inode.DriveID()), f.apiDrive(newDriveID)) {

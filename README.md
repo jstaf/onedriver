@@ -279,6 +279,13 @@ minutes to show up. Moving items
 between a shortcut and the rest of your OneDrive is done as a copy followed by a
 delete, as OneDrive cannot move items between drives.
 
+On work/school accounts, the virtual `SharePoint` folder in the root of your
+OneDrive lists every SharePoint site you have access to as
+`SharePoint/<site>/<document library>`. The contents of the libraries behave
+like shortcuts (see above), but sites and libraries themselves cannot be
+created, renamed or removed. System libraries (like "Site Assets") are hidden,
+and newly accessible sites show up after restarting onedriver.
+
 onedriver loads files into memory when you access them. This makes things very
 fast, but obviously doesn't work very well if you have very large files. Use a
 sync client like [rclone](https://rclone.org/) if you need the ability to copy

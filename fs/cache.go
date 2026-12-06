@@ -36,6 +36,10 @@ type Filesystem struct {
 	shortcuts        map[string]*graph.DriveItem
 	shortcutsFetched time.Time
 
+	// SharePoint sites shown in the virtual "SharePoint" folder, by folder ID
+	sharePointM sync.Mutex
+	sharePoint  map[string]spSite
+
 	sync.RWMutex
 	offline    bool
 	lastNodeID uint64
@@ -179,6 +183,10 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 			}
 		}
 
+		if root.targetDriveType() == graph.DriveTypeBusiness {
+			fs.insertSharePoint(auth)
+		}
+
 		// using token=latest because we don't care about existing items - they'll
 		// be downloaded on-demand by the cache
 		fs.deltaLink = "/me/drive/root/delta?token=latest"
@@ -205,7 +213,10 @@ func (f *Filesystem) isForeignDrive(driveID string) bool {
 
 // apiParent returns the drive and item ID of an item's parent as used by the
 // API. Locally, items always reference the ID of their parent inode, which for
-// shortcuts differs from the target item's ID.
+// links to items in other drives differs from the ID of the linked item. Item
+// IDs are not unique across drives (the root folders of all document libraries
+// of a SharePoint site share the same ID), so the linked item's ID cannot be
+// used locally.
 func (f *Filesystem) apiParent(i *Inode) (string, string) {
 	parentID := i.ParentID()
 	if parent := f.GetID(parentID); parent != nil {
@@ -442,10 +453,16 @@ func (f *Filesystem) GetChildrenID(id string, auth *graph.Auth) (map[string]*Ino
 	inode.RUnlock()
 
 	// We haven't fetched the children for this item yet, get them from the server.
-	driveID, targetID := inode.Target()
-	fetched, err := graph.GetItemChildrenDrive(f.apiDrive(driveID), targetID, auth)
-	if err == nil && !f.isForeignDrive(driveID) {
-		fetched = f.withShortcuts(targetID, fetched)
+	var fetched []*graph.DriveItem
+	var err error
+	if isVirtualID(id) {
+		fetched, err = f.virtualChildren(id, auth)
+	} else {
+		driveID, targetID := inode.Target()
+		fetched, err = graph.GetItemChildrenDrive(f.apiDrive(driveID), targetID, auth)
+		if err == nil && !f.isForeignDrive(driveID) {
+			fetched = f.withShortcuts(targetID, fetched)
+		}
 	}
 	if err != nil {
 		if graph.IsOffline(err) {
