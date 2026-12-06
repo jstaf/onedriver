@@ -126,12 +126,28 @@ func Delete(resource string, auth *Auth, headers ...Header) error {
 	return err
 }
 
-// IDPath computes the resource path for an item by ID
+// IDPath computes the resource path for an item by ID in the user's own drive
 func IDPath(id string) string {
-	if id == "root" {
-		return "/me/drive/root"
+	return ItemPath("", id)
+}
+
+// drivePath returns the API prefix for a drive. An empty driveID refers to the
+// user's own drive.
+func drivePath(driveID string) string {
+	if driveID == "" {
+		return "/me/drive"
 	}
-	return "/me/drive/items/" + url.PathEscape(id)
+	return "/drives/" + url.PathEscape(driveID)
+}
+
+// ItemPath computes the resource path for an item by ID within a specific
+// drive. An empty driveID refers to the user's own drive. Items in other drives
+// are things like folders shared from or linked to other SharePoint sites.
+func ItemPath(driveID string, id string) string {
+	if id == "root" {
+		return drivePath(driveID) + "/root"
+	}
+	return drivePath(driveID) + "/items/" + url.PathEscape(id)
 }
 
 // ResourcePath translates an item's path to the proper path used by Graph
@@ -150,9 +166,9 @@ func childrenPath(path string) string {
 	return ResourcePath(path) + ":/children"
 }
 
-// ChildrenPathID returns the API resource path of an item's children
-func childrenPathID(id string) string {
-	return fmt.Sprintf("/me/drive/items/%s/children", url.PathEscape(id))
+// childrenPathID returns the API resource path of an item's children
+func childrenPathID(driveID string, id string) string {
+	return ItemPath(driveID, id) + "/children"
 }
 
 // User represents the user. Currently only used to fetch the account email so

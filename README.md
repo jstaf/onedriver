@@ -268,6 +268,17 @@ Recycle Bin APIs - if you want to empty or restore the OneDrive Recycle Bin, you
 must do so through the OneDrive web UI (onedriver uses the native system
 trash/restore functionality independently of the OneDrive Recycle Bin).
 
+Folders and files from other SharePoint sites or other users' OneDrives that have
+been added to your OneDrive as shortcuts ("Add shortcut to My files") show up as
+regular folders/files and can be read and written. OneDrive does not report
+changes inside these shortcuts through its usual change feed, so onedriver
+re-lists every shortcut folder you've opened on each sync cycle (every 30
+seconds) - remote changes there may take a little longer to appear. Adding,
+renaming or removing a shortcut itself on another device can take up to 5
+minutes to show up. Moving items
+between a shortcut and the rest of your OneDrive is done as a copy followed by a
+delete, as OneDrive cannot move items between drives.
+
 onedriver loads files into memory when you access them. This makes things very
 fast, but obviously doesn't work very well if you have very large files. Use a
 sync client like [rclone](https://rclone.org/) if you need the ability to copy

@@ -59,6 +59,11 @@ func (f *Filesystem) DeltaLoop(interval time.Duration) {
 			f.applyDelta(deltas[id])
 		}
 
+		if pollSuccess {
+			f.pollShortcuts(f.auth)
+			f.pollRemoteFolders(f.auth)
+		}
+
 		if !f.IsOffline() {
 			f.SerializeAll()
 		}
@@ -121,6 +126,7 @@ func (f *Filesystem) pollDeltas(auth *graph.Auth) ([]*graph.DriveItem, bool, err
 // * Changed content remotely, but not locally
 // * New items in a folder we have locally
 func (f *Filesystem) applyDelta(delta *graph.DriveItem) error {
+	delta.FillFromRemote()
 	id := delta.ID
 	name := delta.Name
 	parentID := delta.Parent.ID
@@ -236,5 +242,143 @@ func (f *Filesystem) applyDelta(delta *graph.DriveItem) error {
 	}
 
 	ctx.Trace().Str("delta", "skip").Msg("Skipping, no changes relative to local state.")
+	return nil
+}
+
+// remoteTarget is an item in another drive whose state must be polled.
+type remoteTarget struct {
+	inodeID  string // the ID the item is cached under
+	driveID  string
+	targetID string
+	isDir    bool
+}
+
+// remoteTargets returns all folders in the cache that live in other drives and
+// whose children have already been fetched, as well as all links to files in
+// other drives. The delta API of the user's drive does not report changes to
+// either of these.
+func (f *Filesystem) remoteTargets() []remoteTarget {
+	targets := make([]remoteTarget, 0)
+	f.metadata.Range(func(k interface{}, v interface{}) bool {
+		inode := v.(*Inode)
+		inode.RLock()
+		fetched := inode.children != nil
+		inode.RUnlock()
+		driveID, targetID := inode.Target()
+		isDir := inode.IsDir()
+		isLink := inode.remoteTargetID() != ""
+		if f.isForeignDrive(driveID) && ((isDir && fetched) || (!isDir && isLink)) {
+			targets = append(targets, remoteTarget{
+				inodeID:  inode.ID(),
+				driveID:  driveID,
+				targetID: targetID,
+				isDir:    isDir,
+			})
+		}
+		return true
+	})
+	return targets
+}
+
+// pollRemoteFolders re-fetches items in other drives (like folders linked from
+// other SharePoint sites) and applies any changes as if they were deltas.
+func (f *Filesystem) pollRemoteFolders(auth *graph.Auth) {
+	for _, target := range f.remoteTargets() {
+		ctx := log.With().
+			Str("driveID", target.driveID).
+			Str("id", target.targetID).
+			Logger()
+		if target.isDir {
+			snapshot := f.childSnapshot(target.inodeID)
+			fetched, err := graph.GetItemChildrenDrive(f.apiDrive(target.driveID), target.targetID, auth)
+			if err != nil {
+				ctx.Warn().Err(err).Msg("Could not poll remote folder for changes.")
+			} else {
+				f.applyRemoteListing(target.inodeID, snapshot, fetched)
+			}
+		} else {
+			item, err := graph.GetItemDrive(f.apiDrive(target.driveID), target.targetID, auth)
+			if err != nil {
+				ctx.Warn().Err(err).Msg("Could not poll remote file for changes.")
+			} else {
+				f.applyRemoteFile(target.inodeID, item)
+			}
+		}
+	}
+}
+
+// childSnapshot returns the set of child IDs a folder currently has cached.
+func (f *Filesystem) childSnapshot(folderID string) map[string]bool {
+	snapshot := make(map[string]bool)
+	if folder := f.GetID(folderID); folder != nil {
+		folder.RLock()
+		for _, childID := range folder.children {
+			snapshot[childID] = true
+		}
+		folder.RUnlock()
+	}
+	return snapshot
+}
+
+// applyRemoteFile applies the server state of a linked file in another drive
+// to the link inode.
+func (f *Filesystem) applyRemoteFile(linkID string, item *graph.DriveItem) {
+	link := f.GetID(linkID)
+	if link == nil {
+		return
+	}
+	link.RLock()
+	item.ID = link.DriveItem.ID
+	item.Name = link.DriveItem.Name
+	parent := link.DriveItem.Parent
+	if parent != nil {
+		copied := *parent
+		item.Parent = &copied
+	}
+	link.RUnlock()
+	if parent != nil {
+		f.applyDelta(item)
+	}
+}
+
+// applyRemoteListing applies a fresh listing of a remote folder's children to
+// the cache. snapshot is the set of child IDs the folder had before the listing
+// was fetched - only those are considered for deletion or moves, so that local
+// changes made while the listing was being fetched are not reverted.
+func (f *Filesystem) applyRemoteListing(folderID string, snapshot map[string]bool, fetched []*graph.DriveItem) {
+	present := make(map[string]bool)
+	for _, item := range fetched {
+		if item.Parent == nil {
+			item.Parent = &graph.DriveItemParent{}
+		}
+		item.Parent.ID = folderID
+		present[item.ID] = true
+		local := f.GetID(item.ID)
+		movedLocally := snapshot[item.ID] && local != nil && local.ParentID() != folderID
+		if !movedLocally {
+			f.applyDelta(item)
+		}
+	}
+
+	for childID := range snapshot {
+		if !present[childID] && !isLocalID(childID) {
+			child := f.GetID(childID)
+			if child != nil && child.ParentID() == folderID && !child.HasChanges() {
+				f.applyDelta(&graph.DriveItem{
+					ID:      childID,
+					Name:    child.Name(),
+					Parent:  &graph.DriveItemParent{ID: folderID},
+					Folder:  folderFacet(child.IsDir()),
+					Deleted: &graph.Deleted{State: "deleted"},
+				})
+			}
+		}
+	}
+}
+
+func folderFacet(isDir bool) *graph.Folder {
+	if isDir {
+		return &graph.Folder{}
+	}
 	return nil
 }
