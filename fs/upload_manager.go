@@ -156,7 +156,7 @@ func (u *UploadManager) uploadLoop(duration time.Duration) {
 // QueueUpload queues an item for upload.
 func (u *UploadManager) QueueUpload(inode *Inode) error {
 	data := u.fs.getInodeContent(inode)
-	session, err := NewUploadSession(inode, data)
+	session, err := u.fs.newUploadSession(inode, data)
 	if err == nil {
 		u.queue <- session
 	}

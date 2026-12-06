@@ -26,8 +26,19 @@ type Filesystem struct {
 	content   *LoopbackCache
 	auth      *graph.Auth
 	root      string // the id of the filesystem's root item
+	driveID   string // the id of the user's own drive
 	deltaLink string
 	uploads   *UploadManager
+
+	// shortcuts to items in other drives, which the API does not list as
+	// children of their folders
+	shortcutsM       sync.Mutex
+	shortcuts        map[string]*graph.DriveItem
+	shortcutsFetched time.Time
+
+	// SharePoint sites shown in the virtual "SharePoint" folder, by folder ID
+	sharePointM sync.Mutex
+	sharePoint  map[string]spSite
 
 	sync.RWMutex
 	offline    bool
@@ -142,7 +153,18 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 	}
 	// root inode is inode 1
 	fs.root = root.ID()
+	fs.driveID = root.DriveID()
+	if fs.driveID == "" && !fs.IsOffline() {
+		if drive, err := graph.GetDrive(auth); err == nil {
+			fs.driveID = drive.ID
+		}
+	}
 	fs.InsertID(fs.root, root)
+	if !fs.IsOffline() && root.targetDriveType() != graph.DriveTypePersonal {
+		if _, err := fs.loadShortcuts(auth); err != nil {
+			log.Warn().Err(err).Msg("Could not fetch shortcuts to items in other drives.")
+		}
+	}
 
 	fs.uploads = NewUploadManager(2*time.Second, db, fs, auth)
 
@@ -161,6 +183,10 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 			}
 		}
 
+		if root.targetDriveType() == graph.DriveTypeBusiness {
+			fs.insertSharePoint(auth)
+		}
+
 		// using token=latest because we don't care about existing items - they'll
 		// be downloaded on-demand by the cache
 		fs.deltaLink = "/me/drive/root/delta?token=latest"
@@ -168,6 +194,35 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 
 	// deltaloop is started manually
 	return fs
+}
+
+// apiDrive translates a drive ID into the one that should be used for API
+// calls. Our own drive is always addressed as "" (/me/drive).
+func (f *Filesystem) apiDrive(driveID string) string {
+	if driveID == "" || strings.EqualFold(driveID, f.driveID) {
+		return ""
+	}
+	return driveID
+}
+
+// isForeignDrive returns true if the drive ID belongs to a drive other than the
+// user's own drive.
+func (f *Filesystem) isForeignDrive(driveID string) bool {
+	return f.apiDrive(driveID) != ""
+}
+
+// apiParent returns the drive and item ID of an item's parent as used by the
+// API. Locally, items always reference the ID of their parent inode, which for
+// links to items in other drives differs from the ID of the linked item. Item
+// IDs are not unique across drives (the root folders of all document libraries
+// of a SharePoint site share the same ID), so the linked item's ID cannot be
+// used locally.
+func (f *Filesystem) apiParent(i *Inode) (string, string) {
+	parentID := i.ParentID()
+	if parent := f.GetID(parentID); parent != nil {
+		return parent.Target()
+	}
+	return i.DriveID(), parentID
 }
 
 // IsOffline returns whether or not the cache thinks its offline.
@@ -266,7 +321,6 @@ func (f *Filesystem) InsertID(id string, inode *Inode) uint64 {
 		}
 		f.Unlock()
 	}
-
 	parentID := inode.ParentID()
 	if parentID == "" {
 		// root item, or parent not set
@@ -305,9 +359,20 @@ func (f *Filesystem) InsertID(id string, inode *Inode) uint64 {
 
 // InsertChild adds an item as a child of a specified parent ID.
 func (f *Filesystem) InsertChild(parentID string, child *Inode) uint64 {
+	driveID := ""
+	if parent := f.GetID(parentID); parent != nil {
+		driveID, _ = parent.Target()
+		parentID = parent.ID()
+	}
 	child.Lock()
 	// should already be set, just double-checking here.
+	if child.DriveItem.Parent == nil {
+		child.DriveItem.Parent = &graph.DriveItemParent{}
+	}
 	child.DriveItem.Parent.ID = parentID
+	if driveID != "" {
+		child.DriveItem.Parent.DriveID = driveID
+	}
 	id := child.DriveItem.ID
 	child.Unlock()
 	return f.InsertID(id, child)
@@ -388,7 +453,17 @@ func (f *Filesystem) GetChildrenID(id string, auth *graph.Auth) (map[string]*Ino
 	inode.RUnlock()
 
 	// We haven't fetched the children for this item yet, get them from the server.
-	fetched, err := graph.GetItemChildren(id, auth)
+	var fetched []*graph.DriveItem
+	var err error
+	if isVirtualID(id) {
+		fetched, err = f.virtualChildren(id, auth)
+	} else {
+		driveID, targetID := inode.Target()
+		fetched, err = graph.GetItemChildrenDrive(f.apiDrive(driveID), targetID, auth)
+		if err == nil && !f.isForeignDrive(driveID) {
+			fetched = f.withShortcuts(targetID, fetched)
+		}
+	}
 	if err != nil {
 		if graph.IsOffline(err) {
 			log.Warn().Str("id", id).
@@ -405,6 +480,10 @@ func (f *Filesystem) GetChildrenID(id string, auth *graph.Auth) (map[string]*Ino
 	for _, item := range fetched {
 		// we will always have an id after fetching from the server
 		child := NewInodeDriveItem(item)
+		if child.DriveItem.Parent == nil {
+			child.DriveItem.Parent = &graph.DriveItemParent{}
+		}
+		child.DriveItem.Parent.ID = id
 		f.InsertNodeID(child)
 		f.metadata.Store(child.DriveItem.ID, child)
 
@@ -496,9 +575,11 @@ func (f *Filesystem) InsertPath(key string, auth *graph.Auth, inode *Inode) (uin
 
 	// Coded this way to make sure locks are in the same order for the deadlock
 	// detector (lock ordering needs to be the same as InsertID: Parent->Child).
+	driveID, _ := parent.Target()
 	parentID := parent.ID()
 	inode.Lock()
 	inode.DriveItem.Parent.ID = parentID
+	inode.DriveItem.Parent.DriveID = driveID
 	id := inode.DriveItem.ID
 	inode.Unlock()
 
@@ -552,7 +633,12 @@ func (f *Filesystem) MovePath(oldParent, newParent, oldName, newName string, aut
 	// this is the actual move op
 	inode.SetName(newName)
 	parent := f.GetID(newParent)
-	inode.Parent.ID = parent.DriveItem.ID
+	driveID, _ := parent.Target()
+	parentID := parent.ID()
+	inode.Lock()
+	inode.DriveItem.Parent.ID = parentID
+	inode.DriveItem.Parent.DriveID = driveID
+	inode.Unlock()
 	f.InsertID(id, inode)
 	return nil
 }
