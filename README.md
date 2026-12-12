@@ -37,6 +37,19 @@ Getting started with your files on OneDrive is as easy as running:
 list of all the arguments onedriver can be run with you can read the manual page
 by typing `man onedriver` or get a quick summary with `onedriver --help`.
 
+## Keeping folders available offline
+
+With a mount running, pin a file or folder to download it, including all of its
+subfolders, and keep it up to date:
+
+    onedriver --pin ~/OneDrive/Documents
+    onedriver --pin-status ~/OneDrive/Documents
+    onedriver --unpin ~/OneDrive/Documents
+
+Downloads happen in the background, and pins are remembered across restarts.
+Unpinning keeps what was already downloaded. Files are still read-only while
+offline.
+
 ## Key features
 
 onedriver has several nice features that make it significantly more useful than

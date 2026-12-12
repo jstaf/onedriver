@@ -28,6 +28,7 @@ type Filesystem struct {
 	root      string // the id of the filesystem's root item
 	deltaLink string
 	uploads   *UploadManager
+	pins      *pinner
 
 	sync.RWMutex
 	offline    bool
@@ -107,6 +108,7 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 		db:            db,
 		auth:          auth,
 		opendirs:      make(map[uint64][]*Inode),
+		pins:          newPinner(db),
 	}
 
 	rootItem, err := graph.GetItem("root", auth)
