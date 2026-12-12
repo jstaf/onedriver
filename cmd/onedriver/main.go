@@ -29,6 +29,8 @@ fetched on-demand and cached locally. Only files you actually use will be
 downloaded. While offline, the filesystem will be read-only until
 connectivity is re-established.
 
+Use --pin on a file or folder inside a mount to keep it available offline.
+
 Usage: onedriver [options] <mountpoint>
 
 Valid options:
@@ -60,6 +62,12 @@ func main() {
 	debugOn := flag.BoolP("debug", "d", false, "Enable FUSE debug logging. "+
 		"This logs communication between onedriver and the kernel.")
 	help := flag.BoolP("help", "h", false, "Displays this help message.")
+	pin := flag.Bool("pin", false,
+		"Keep the given files or folders available offline, then exit.")
+	unpin := flag.Bool("unpin", false,
+		"Stop keeping the given files or folders available offline, then exit.")
+	pinStatus := flag.Bool("pin-status", false,
+		"Show how much of the given files or folders is available offline, then exit.")
 	flag.Usage = usage
 	flag.Parse()
 
@@ -70,6 +78,11 @@ func main() {
 	if *versionFlag {
 		fmt.Println("onedriver", common.Version())
 		os.Exit(0)
+	}
+
+	if *pin || *unpin || *pinStatus {
+		// these talk to the already running mount that contains the paths
+		os.Exit(pinCommand(*pin, *unpin, flag.Args()))
 	}
 
 	config := common.LoadConfig(*configPath)
@@ -127,11 +140,11 @@ func main() {
 	filesystem := fs.NewFilesystem(auth, cachePath)
 	go filesystem.DeltaLoop(30 * time.Second)
 	xdgVolumeInfo(filesystem, auth)
+	go filesystem.PinLoop(30 * time.Second)
 
 	server, err := fuse.NewServer(filesystem, mountpoint, &fuse.MountOptions{
 		Name:          "onedriver",
 		FsName:        "onedriver",
-		DisableXAttrs: true,
 		MaxBackground: 1024,
 		Debug:         *debugOn,
 	})
@@ -182,4 +195,39 @@ func xdgVolumeInfo(filesystem *fs.Filesystem, auth *graph.Auth) {
 	if json.Unmarshal(resp, &inode) == nil {
 		filesystem.InsertID(inode.ID(), inode)
 	}
+}
+
+// pinCommand implements --pin, --unpin and --pin-status. Returns the exit code.
+func pinCommand(pin bool, unpin bool, paths []string) int {
+	if len(paths) == 0 || (pin && unpin) {
+		fmt.Fprintln(os.Stderr, "Usage: onedriver --pin|--unpin|--pin-status PATH...")
+		return 1
+	}
+	code := 0
+	for _, path := range paths {
+		var err error
+		if pin {
+			err = syscall.Setxattr(path, fs.XattrPinned, []byte("1"), 0)
+		} else if unpin {
+			err = syscall.Setxattr(path, fs.XattrPinned, []byte("0"), 0)
+		}
+		status := make([]byte, 256)
+		var n int
+		if err == nil {
+			n, err = syscall.Getxattr(path, fs.XattrStatus, status)
+		}
+		switch err {
+		case nil:
+			fmt.Printf("%s: %s\n", path, status[:n])
+			continue
+		case syscall.EBUSY:
+			fmt.Fprintf(os.Stderr, "%s: pinned by a parent folder, unpin that folder instead\n", path)
+		case syscall.ENOTSUP, syscall.ENODATA, syscall.ENOSYS:
+			fmt.Fprintf(os.Stderr, "%s: not inside a onedriver mount that supports pinning\n", path)
+		default:
+			fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
+		}
+		code = 1
+	}
+	return code
 }
