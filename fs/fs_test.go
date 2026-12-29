@@ -262,6 +262,44 @@ massa lectus mattis dolor, in volutpat nulla lectus id neque.`
 	require.Equal(t, match, string(result), "Content did not match expected output.")
 }
 
+// Opening a file a second time while another handle has unflushed writes must not
+// replace those writes with the server's copy. OnlyOffice saves files this way.
+func TestReopenWithUnflushedWrites(t *testing.T) {
+	t.Parallel()
+	fname := filepath.Join(TestDir, "reopen_unflushed.txt")
+	remotePath := "/onedriver_tests/reopen_unflushed.txt"
+	require.NoError(t, os.WriteFile(fname, []byte("original content"), 0644))
+
+	// the file must exist on the server, files with local IDs are never downloaded
+	require.Eventually(t, func() bool {
+		inode, err := fs.GetPath(remotePath, auth)
+		return err == nil && inode != nil && !isLocalID(inode.ID())
+	}, retrySeconds, time.Second, "File was never uploaded.")
+
+	file, err := os.OpenFile(fname, os.O_RDWR, 0644)
+	require.NoError(t, err)
+	defer file.Close()
+	content := "edited"
+	_, err = file.WriteAt([]byte(content), 0)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(int64(len(content))))
+
+	// open, read, and close through a second handle while the first is still open
+	read, err := os.ReadFile(fname)
+	require.NoError(t, err)
+	assert.Equal(t, content, string(read), "Unflushed writes were lost on reopen.")
+	require.NoError(t, file.Close())
+
+	require.Eventually(t, func() bool {
+		item, err := graph.GetItemPath(remotePath, auth)
+		if err != nil {
+			return false
+		}
+		remote, _, err := graph.GetItemContent(item.ID, auth)
+		return err == nil && string(remote) == content
+	}, retrySeconds, time.Second, "Edited content was not uploaded.")
+}
+
 // Statfs should succeed
 func TestStatFs(t *testing.T) {
 	t.Parallel()
