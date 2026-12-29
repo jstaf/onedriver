@@ -501,6 +501,14 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 		return fuse.OK
 	}
 
+	if inode.hasChanges {
+		// Another handle has written to this file and has not been flushed yet,
+		// so the cached content is expected to differ from the last known hash.
+		// It is newer than the server's copy: re-downloading would destroy it.
+		ctx.Info().Msg("Using cached content with local changes.")
+		return fuse.OK
+	}
+
 	if inode.VerifyChecksum(graph.QuickXORHashStream(fd)) {
 		// disk content is only used if the checksums match
 		ctx.Info().Msg("Found content in cache.")
